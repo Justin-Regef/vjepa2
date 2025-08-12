@@ -25,6 +25,9 @@ import torch
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel
+import torchvision
+from pathlib import Path
+
 
 from app.vjepa.transforms import make_transforms
 from app.vjepa.utils import init_opt, init_video_model, load_checkpoint
@@ -49,6 +52,70 @@ torch.backends.cudnn.benchmark = True
 
 
 logger = get_logger(__name__, force=True)
+
+
+def save_video_clips(clips, masks_enc, filenames, cfg_data, output_dir="debug_output"):
+    output_dir = Path(output_dir)
+    output_dir.mkdir(exist_ok=True)
+
+    mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1, 1)
+    std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1, 1)
+
+    crop_size = cfg_data.get("crop_size", 224)
+    patch_size = cfg_data.get("patch_size")
+    tubelet_size = cfg_data.get("tubelet_size")
+
+    # There can be multiple tensors in clips, one for each fpc value
+    clip_idx_offset = 0
+    for i, clip_tensor in enumerate(clips):
+        # clips is a list of tensors of shape (B, C, T, H, W)
+        # masks_enc is a list of lists of tensors
+        mask_tensor = masks_enc[i][0] # Assuming one mask generator
+
+        for j in range(clip_tensor.shape[0]):
+            clip = clip_tensor[j]
+            mask = mask_tensor[j]
+            filename = filenames[clip_idx_offset + j]
+
+            # Denormalize
+            clip_denorm = clip.cpu().unsqueeze(0) * std + mean
+            clip_denorm = (clip_denorm.squeeze(0).permute(1, 2, 3, 0) * 255).byte()
+
+            # Save unmasked clip
+            base_filename = Path(filename).name
+            unmasked_path = output_dir / f"unmasked_{base_filename}.mp4"
+            torchvision.io.write_video(str(unmasked_path), clip_denorm, fps=8)
+
+            # Create masked clip
+            fpc = clip.shape[1]
+            height = crop_size // patch_size
+            width = crop_size // patch_size
+            duration = fpc // tubelet_size
+
+            masked_clip = clip_denorm.clone()
+
+            full_mask_indices = set(range(duration * height * width))
+            kept_indices = set(mask.cpu().numpy())
+            masked_indices = full_mask_indices - kept_indices
+
+            for idx in masked_indices:
+                t, h, w = np.unravel_index(idx, (duration, height, width))
+
+                t_start = t * tubelet_size
+                h_start = h * patch_size
+                w_start = w * patch_size
+
+                t_end = t_start + tubelet_size
+                h_end = h_start + patch_size
+                w_end = w_start + patch_size
+
+                masked_clip[t_start:t_end, h_start:h_end, w_start:w_end, :] = 0
+
+            # Save masked clip
+            masked_path = output_dir / f"masked_{base_filename}.mp4"
+            torchvision.io.write_video(str(masked_path), masked_clip, fps=8)
+
+        clip_idx_offset += clip_tensor.shape[0]
 
 
 def main(args, resume_preempt=False):
@@ -391,16 +458,23 @@ def main(args, resume_preempt=False):
                 mask_meters[fpc].update(bs / batch_size)
 
             def load_clips():
-                all_clips, all_masks_enc, all_masks_pred = [], [], []
+                all_clips, all_masks_enc, all_masks_pred, all_filenames = [], [], [], []
                 for fpc_sample in sample:
                     udata, masks_enc, masks_pred = fpc_sample
                     all_clips += [udata[0][0].to(device, non_blocking=True)]
                     all_masks_enc += [[m.to(device, non_blocking=True) for m in masks_enc]]
                     all_masks_pred += [[m.to(device, non_blocking=True) for m in masks_pred]]
-                return all_clips, all_masks_enc, all_masks_pred
+                    all_filenames += udata[3]
+                return all_clips, all_masks_enc, all_masks_pred, all_filenames
 
-            clips, masks_enc, masks_pred = load_clips()
+            clips, masks_enc, masks_pred, filenames = load_clips()
             data_elapsed_time_ms = (time.time() - itr_start_time) * 1000.0
+
+            if itr == 0 and rank == 0:
+                logger.info("Saving video clips for debugging...")
+                save_video_clips(clips, masks_enc, filenames, cfgs_data)
+                logger.info("Done saving video clips. Exiting.")
+                return
 
             if sync_gc and (itr + 1) % GARBAGE_COLLECT_ITR_FREQ == 0:
                 logger.info("Running garbage collection...")
