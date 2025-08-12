@@ -243,7 +243,7 @@ class VideoDataset(torch.utils.data.Dataset):
         if self.transform is not None:
             buffer = [self.transform(clip) for clip in buffer]
 
-        return buffer, label, clip_indices
+        return buffer, label, clip_indices, sample
 
     def get_item_image(self, index):
         sample = self.samples[index]
@@ -268,7 +268,7 @@ class VideoDataset(torch.utils.data.Dataset):
         if self.transform is not None:
             buffer = [self.transform(buffer)]
 
-        return buffer, label, clip_indices
+        return buffer, label, clip_indices, sample
 
     def loadvideo_decord(self, sample, fpc):
         """Load video content using Decord"""
